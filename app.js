@@ -5,14 +5,24 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19,
 let S = { done: {}, bins: {}, track: [], start: null, time: 0, steps: [], at: 0, closed: true };
 let net, db, E = {}, lines = {}, watch, prev, me, last, off = 0, picking, busy, lock, tick;
 const worker = new Worker("worker.js");
-const near = L.polyline([], { color: "#2f8cff", weight: 6 }), far = L.polyline([], { color: "#2f8cff", weight: 2, opacity: .45 });
+const near = L.polyline([], { color: "#2f8cff", weight: 6 });
 const trail = L.polyline([], { color: "#ff9a1f", weight: 2 });
 
-const idb = (mode, fn) => new Promise((ok, no) => {
-  const r = fn(db.transaction("kv", mode).objectStore("kv"));
-  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
-});
-const save = () => idb("readwrite", s => s.put(S, "state")).catch(() => say("A mentés nem sikerült!"));
+let loaded = false, following = false, autoPlanned = false;
+const openDB = () => new Promise((ok, no) => { const r = indexedDB.open("abony", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+async function idb(mode, fn) {
+  for (let k = 0; ; k++) {
+    try {
+      db = db || await openDB();
+      return await new Promise((ok, no) => {
+        const r = fn(db.transaction("kv", mode).objectStore("kv"));
+        r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+      });
+    } catch (e) { db = null; if (k) throw e; }   // megszakadt kapcsolat: egyszer újranyitjuk
+  }
+}
+const save = () => loaded && idb("readwrite", s => s.put(S, "state")).catch(e => say(`A mentés nem sikerült: ${e?.name} ${e?.message}`));
 const xy = p => [p[1] * 111195 * Math.cos(47.19 * Math.PI / 180), p[0] * 111195];
 
 function project(e, q) {           // legközelebbi pont a szakaszon
@@ -64,9 +74,29 @@ function follow() {
   drawRoute();
 }
 const geom = ([id, u]) => u === E[id].u ? E[id].pts : [...E[id].pts].reverse();
+const arrows = L.layerGroup();
 function drawRoute() {
-  near.setLatLngs(S.steps.slice(S.at, S.at + 15).map(geom));
-  far.setLatLngs(S.steps.slice(S.at + 15).map(geom));
+  const next = S.steps.slice(S.at, S.at + 8).map(geom);
+  near.setLatLngs(next); arrows.clearLayers();
+  for (const p of next) {
+    const i = Math.max(1, Math.floor(p.length / 2)), a = xy(p[i - 1]), b = xy(p[i]);
+    const deg = Math.atan2(b[0] - a[0], b[1] - a[1]) * 180 / Math.PI;
+    L.marker([(p[i - 1][0] + p[i][0]) / 2, (p[i - 1][1] + p[i][1]) / 2], { interactive: false, icon: L.divIcon({ className: "", iconSize: [16, 16],
+      html: `<div style="transform:rotate(${deg}deg);color:#fff;font:14px/16px system-ui;text-align:center;text-shadow:0 0 3px #000">▲</div>` }) }).addTo(arrows);
+  }
+}
+async function mask() {          // a városhatáron kívüli terület eltakarása
+  try {
+    let g = await idb("readonly", s => s.get("border"));
+    if (!g) {
+      const j = await (await fetch("https://nominatim.openstreetmap.org/search?q=Abony,Hungary&format=geojson&polygon_geojson=1&featureType=settlement")).json();
+      g = j.features.map(f => f.geometry).find(x => /Polygon$/.test(x.type));
+      await idb("readwrite", s => s.put(g, "border"));
+    }
+    const rings = (g.type === "Polygon" ? [g.coordinates] : g.coordinates).map(p => p[0].map(([x, y]) => [y, x]));
+    L.polygon([[[85, -180], [85, 180], [-85, 180], [-85, -180]], ...rings],
+      { color: "#8fb3c9", weight: 2, fillColor: "#14202b", fillOpacity: 1, interactive: false }).addTo(map);
+  } catch { say("A városhatár nem tölthető be, a környék látszik."); }
 }
 function stats() {
   let all = 0, got = 0, n = 0;
@@ -101,6 +131,11 @@ worker.onerror = () => { busy = false; say("A számítómodul nem indult el (int
 function fix({ coords: c, timestamp: t }) {
   const ll = [c.latitude, c.longitude]; last = ll;
   me = me || L.circleMarker(ll, { radius: 8, color: "#ff9a1f", fillOpacity: 1 }).addTo(map); me.setLatLng(ll);
+  if (following) map.setView(ll, Math.max(map.getZoom(), 17));
+  if (!autoPlanned && !S.steps.length && c.accuracy <= 30) {
+    const n = nearestNode(ll);
+    if (map.distance(ll, net.nodes[n]) < 500) { autoPlanned = true; S.start = n; plan(); }
+  }
   S.track.push([+ll[0].toFixed(6), +ll[1].toFixed(6), t, Math.round(c.accuracy)]); trail.addLatLng(ll);
   if (c.accuracy > 30) { prev = null; return say(`Gyenge GPS (±${Math.round(c.accuracy)} m), nem jelölök.`); }
   match(xy(ll), t); follow(); stats();
@@ -122,7 +157,7 @@ $("go").onclick = () => {
     { enableHighAccuracy: true, maximumAge: 0 });
   let t = Date.now(), k = 0;
   tick = setInterval(() => { S.time += Date.now() - t; t = Date.now(); stats(); if (++k % 5 === 0) save(); }, 1000);
-  wake(); $("go").textContent = "STOP";
+  wake(); $("go").textContent = "STOP"; following = true; if (last) map.setView(last, 17);
   say("Követés fut. Tartsd az alkalmazást előtérben és a kijelzőt bekapcsolva: iPhone-on a háttérben a GPS leáll. Vezetés közben ne kezeld a telefont.");
 };
 document.addEventListener("visibilitychange", () => { prev = null; if (document.hidden) save(); else if (watch != null) wake(); });
@@ -132,16 +167,15 @@ map.on("click", ev => {
   L.marker(net.nodes[S.start]).addTo(map); save(); plan();
 });
 $("plan").onclick = () => plan();
-$("me").onclick = () => last ? map.setView(last, 17) : map.locate({ setView: true, maxZoom: 17 });
-$("all").onclick = () => map.fitBounds(Object.values(net.nodes));
+map.on("dragstart", () => following = false);
+$("me").onclick = () => (following = true, last) ? map.setView(last, 17) : map.locate({ setView: true, maxZoom: 17 });
+$("all").onclick = () => (following = false, map).fitBounds(Object.values(net.nodes));
 $("reset").onclick = async () => {
   if (!confirm("Minden haladás és GPS-adat törlődik. Biztos?")) return;
   if (watch != null) stop();
   await idb("readwrite", s => s.delete("state")); location.reload();
 };
 (async () => {
-  db = await new Promise((ok, no) => { const r = indexedDB.open("abony", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => ok(r.result); r.onerror = no; });
   S = { ...S, ...await idb("readonly", s => s.get("state")) };
   const res = await fetch("data/network.json");
   if (!res.ok) return say("Hiányzik a data/network.json. Futtasd: python build_data.py");
@@ -150,8 +184,8 @@ $("reset").onclick = async () => {
     E[e.id] = e; e.xy = e.pts.map(xy);
     lines[e.id] = L.polyline(e.pts, { color: S.done[e.id] ? "#35c46a" : "#8b969e", weight: 4 }).bindTooltip(e.name).addTo(map);
   }
-  far.addTo(map); near.addTo(map); trail.addTo(map).setLatLngs(S.track.map(p => [p[0], p[1]]));
+  near.addTo(map); arrows.addTo(map); trail.addTo(map).setLatLngs(S.track.map(p => [p[0], p[1]]));
   if (S.start && net.nodes[S.start]) L.marker(net.nodes[S.start]).addTo(map); else S.start = null;
-  $("closed").checked = S.closed; $("all").onclick(); drawRoute(); stats();
+  $("closed").checked = S.closed; $("all").onclick(); drawRoute(); stats(); loaded = true; mask();
   say("Kész. Válassz kezdőpontot.");
 })().catch(e => say("Indítási hiba: " + e));

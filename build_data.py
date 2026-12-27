@@ -2,7 +2,7 @@
 """Abony úthálózatának letöltése OSM-ből: data/network.json"""
 import json, math, sys, urllib.request, urllib.parse, collections, pathlib
 import networkx as nx
-types = "motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link"
+types = "trunk|primary|secondary|tertiary|unclassified|residential|living_street|trunk_link|primary_link|secondary_link|tertiary_link"
 if "--tracks" in sys.argv: types += "|track"
 Q = f'''[out:json][timeout:120];
 area["boundary"="administrative"]["admin_level"="8"]["name"="Abony"]->.a;
