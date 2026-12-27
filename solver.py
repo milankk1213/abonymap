@@ -12,7 +12,7 @@ def solve(net, start, visited=(), closed=True, match=True):
     comp = (nx.descendants(H, start) & nx.ancestors(H, start)) | {start}
     H = H.subgraph(comp).copy()
     seen, L = set(visited), {e["id"]: e["len"] for e in net["edges"]}
-    req = [e for e in net["edges"] if e["u"] in comp and e["v"] in comp and e["id"] not in seen]
+    req = [e for e in net["edges"] if e["u"] in comp and e["v"] in comp and e["id"] not in seen and e.get("req", True)]
     lost = [e["id"] for e in net["edges"] if not (e["u"] in comp and e["v"] in comp)]
     arcs = [(e["u"], e["v"], e["id"]) for e in req if e["oneway"]]
     two = [(e["u"], e["v"], e["id"]) for e in req if not e["oneway"]]
